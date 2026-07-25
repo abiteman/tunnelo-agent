@@ -135,6 +135,7 @@ set_env_value() {
 
 [ -n "$TOKEN" ] && set_env_value TUNNELO_TOKEN "$TOKEN"
 [ -n "${TUNNELO_GATEWAY_URL:-}" ] && set_env_value TUNNELO_GATEWAY_URL "$TUNNELO_GATEWAY_URL"
+[ "${TUNNELO_SERVICE_URL+x}" = x ] && set_env_value TUNNELO_SERVICE_URL "$TUNNELO_SERVICE_URL"
 # An explicitly empty value clears a previous multi-service list and returns
 # the agent to its single-service default.
 [ "${TUNNELO_SERVICES+x}" = x ] && set_env_value TUNNELO_SERVICES "$TUNNELO_SERVICES"

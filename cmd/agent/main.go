@@ -319,6 +319,11 @@ func registerWithRetry(ctx context.Context, cfg *config.Config, prev *register.S
 				if prev == nil {
 					return nil, fmt.Errorf("registration rejected — check your setup token in the Tunnelo dashboard: %w", err)
 				}
+				if apiErr.Code == "invalid_agent" {
+					if rmErr := register.Remove(cfg.StateDir); rmErr != nil {
+						return nil, fmt.Errorf("configuration update rejected and removing revoked agent state failed: %v: %w", rmErr, err)
+					}
+				}
 				return nil, fmt.Errorf("configuration update rejected — the saved agent credentials may have been revoked: %w", err)
 			}
 			if !apiErr.Retryable() {

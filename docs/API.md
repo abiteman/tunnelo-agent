@@ -55,8 +55,11 @@ How the agent reacts:
 ## `POST /v1/agents/register`
 
 Exchanges a one-time setup token for a WireGuard peer configuration. The token
-is consumed only after registration is durably committed; a repeated request
-returns `409 token_used` without replacing the active agent.
+is consumed only after registration is durably committed. For 10 minutes, an
+identical retry (same public key, mode, and services) returns the original
+agent ID and secret so a lost success response is recoverable. A changed
+request, or one after that window, returns `409 token_used` without replacing
+the active agent.
 
 Auth: **setup token**.
 

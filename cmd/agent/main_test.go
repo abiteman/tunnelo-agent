@@ -1,6 +1,10 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/abiteman/tunnelo-agent/internal/config"
@@ -35,5 +39,37 @@ func TestRegistrationFingerprintTracksOnlyGatewayVisibleChanges(t *testing.T) {
 	modeChange.TunnelMode = register.TunnelExternal
 	if got := registrationFingerprint(&modeChange); got == original {
 		t.Fatal("tunnel mode change did not trigger gateway reconfiguration")
+	}
+}
+
+func TestReconfigureInvalidAgentRemovesPersistedState(t *testing.T) {
+	dir := t.TempDir()
+	prev := &register.State{AgentID: "agt_revoked", AgentSecret: "as_revoked"}
+	if err := prev.Save(dir); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":"invalid_agent","message":"credentials revoked"}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := &config.Config{GatewayURL: server.URL, StateDir: dir}
+	_, err := registerWithRetry(context.Background(), cfg, prev, register.Request{}, nil)
+	if err == nil {
+		t.Fatal("reconfigure returned nil error")
+	}
+	var apiErr *register.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != "invalid_agent" {
+		t.Fatalf("reconfigure error = %v, want invalid_agent", err)
+	}
+	state, loadErr := register.LoadState(dir)
+	if loadErr != nil {
+		t.Fatalf("load state: %v", loadErr)
+	}
+	if state != nil {
+		t.Fatalf("state = %#v, want removed revoked credentials", state)
 	}
 }
