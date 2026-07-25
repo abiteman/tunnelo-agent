@@ -30,3 +30,40 @@ jobs:
 
       - name: cross-compile check (arm64)
         run: GOARCH=arm64 go build ./...
+
+  # install.sh is the documented bare-metal install path and edits the systemd
+  # environment file in place, so a syntax error there breaks redeploys for
+  # every existing host. Nothing else in CI parses it.
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Checked with sh, not bash: the script declares #!/bin/sh and runs under
+      # dash on Debian/Ubuntu targets, where a bashism would fail at install
+      # time rather than here.
+      - name: syntax check
+        run: sh -n install.sh
+
+      # shellcheck is preinstalled on ubuntu-latest.
+      - name: shellcheck
+        run: shellcheck install.sh
+
+  # The release runs goreleaser on a tag push, where a config error means a
+  # failed release rather than a failed check. Validating it here keeps that
+  # feedback on the pull request.
+  release-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: check
