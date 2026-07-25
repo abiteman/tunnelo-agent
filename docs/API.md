@@ -15,8 +15,8 @@ Two credentials exist:
 
 | Credential | Obtained | Used for |
 |---|---|---|
-| **User token** | Issued to the user at signup (dashboard) | `POST /v1/agents/register` only |
-| **Agent secret** | Returned by registration | Every other endpoint |
+| **Setup token** | Issued by the dashboard | One successful `POST /v1/agents/register` enrollment |
+| **Agent secret** | Returned by registration | Configuration updates and every other endpoint |
 
 Both are sent as `Authorization: Bearer <value>`.
 
@@ -33,6 +33,7 @@ Non-2xx responses carry:
 | 400 | `bad_request` | malformed body / missing or invalid field |
 | 401 | `invalid_token` | user token unknown or revoked (registration) |
 | 401 | `invalid_agent` | agent credentials revoked |
+| 409 | `token_used` | setup token already consumed |
 | 413 | `too_large` | speed-test upload exceeded the advertised size |
 | 503 | `not_ready` | gateway cannot verify agent state right now; retry with backoff |
 | 500 | `internal` | gateway-side failure; safe to retry with backoff |
@@ -53,11 +54,14 @@ How the agent reacts:
 
 ## `POST /v1/agents/register`
 
-Exchanges a user token for a WireGuard peer configuration. Idempotent per
-token: re-registering with the same token replaces the previous peer for that
-server seat.
+Exchanges a one-time setup token for a WireGuard peer configuration. The token
+is consumed only after registration is durably committed. For 10 minutes, an
+identical retry (same public key, mode, and services) returns the original
+agent ID and secret so a lost success response is recoverable. A changed
+request, or one after that window, returns `409 token_used` without replacing
+the active agent.
 
-Auth: **user token**.
+Auth: **setup token**.
 
 Request:
 
@@ -130,9 +134,18 @@ reports via the speedtest endpoint):
 - `allowed_ips` is deliberately narrow (the gateway's tunnel IP only): the
   tunnel carries proxy traffic, nothing else.
 - `heartbeat_interval_seconds` sets the agent's reporting cadence.
-- Re-registering with the same user token replaces the previous peer for
-  the seat and **revokes the old `agent_secret`** — one seat, one active
-  peer.
+- The setup token cannot be reused. Replacing a host or recovering after its
+  state is lost requires deliberate token rotation in the dashboard.
+
+## `PUT /v1/agents/{agent_id}/registration`
+
+Applies gateway-visible environment changes using the enrolled agent's saved
+credentials. The request and response match initial registration; the existing
+WireGuard public key is required and the `agent_secret` remains valid. Services
+omitted from the request are removed. This is how IP/port changes are deployed
+without requesting a new setup token.
+
+Auth: **agent secret**.
 
 ## `POST /v1/agents/{agent_id}/heartbeat`
 

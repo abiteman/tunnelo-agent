@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/abiteman/tunnelo-agent/internal/register"
 )
@@ -15,6 +16,9 @@ func TestLoadDefaultsAndFlags(t *testing.T) {
 	}
 	if cfg.GatewayURL != defaultGatewayURL || cfg.Interface != "tunnelo0" {
 		t.Errorf("defaults = %+v", cfg)
+	}
+	if cfg.MaxConnections != 256 || cfg.ConnectionIdleTimeout != 10*time.Minute {
+		t.Errorf("connection defaults = %d/%v, want 256/10m", cfg.MaxConnections, cfg.ConnectionIdleTimeout)
 	}
 
 	cfg, err = Load([]string{
@@ -66,6 +70,12 @@ func TestLoadRejectsBadInput(t *testing.T) {
 	}
 	if _, err := Load([]string{"--tunnel-mode", "sidecar"}); err == nil {
 		t.Error("Load accepted bogus tunnel mode")
+	}
+	if _, err := Load([]string{"--max-connections", "0"}); err == nil {
+		t.Error("Load accepted zero max connections")
+	}
+	if _, err := Load([]string{"--connection-idle-timeout", "10s"}); err == nil {
+		t.Error("Load accepted an unsafe idle timeout")
 	}
 }
 

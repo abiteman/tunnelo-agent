@@ -21,10 +21,11 @@ type State struct {
 	ServicePort int             `json:"service_port"`
 	// Services is the per-service subdomain/port assignment, primary first.
 	// Subdomain/ServicePort above mirror the primary.
-	Services          []ServiceState  `json:"services,omitempty"`
-	HeartbeatInterval int             `json:"heartbeat_interval_seconds"`
-	Speedtest         SpeedtestConfig `json:"speedtest"`
-	SpeedtestDone     bool            `json:"speedtest_done"`
+	Services                []ServiceState  `json:"services,omitempty"`
+	HeartbeatInterval       int             `json:"heartbeat_interval_seconds"`
+	Speedtest               SpeedtestConfig `json:"speedtest"`
+	SpeedtestDone           bool            `json:"speedtest_done"`
+	RegistrationFingerprint string          `json:"registration_fingerprint,omitempty"`
 }
 
 // ServiceState is one service's gateway assignment, persisted so restarts

@@ -93,28 +93,53 @@ tar -xzf "$TMP/$TARBALL" -C "$TMP" tunnelo-agent
 install -m 0755 "$TMP/tunnelo-agent" "$BIN_DIR/tunnelo-agent"
 echo "Installed $BIN_DIR/tunnelo-agent"
 
-# Write the environment file only when a token was provided, so re-running
-# the installer to upgrade never clobbers an existing registration.
-#
-# TUNNELO_GATEWAY_URL and TUNNELO_SERVICES are passed through from the
-# installer's environment when set (the dashboard's one-liner sets the gateway
-# URL, since the binary's compiled default only matches the public instance —
-# self-hosted and non-default deployments must point the agent at their own
-# api.<domain>). Both are optional; unset means the agent's built-in defaults.
-if [ -n "$TOKEN" ]; then
-    mkdir -p "$(dirname "$ENV_FILE")"
-    umask 077
+# Create the protected environment file on first install. On later runs, update
+# only values explicitly supplied by the operator. This preserves the consumed
+# setup token and any advanced settings while allowing IP/port changes through
+# TUNNELO_SERVICES without rotating the token.
+mkdir -p "$(dirname "$ENV_FILE")"
+umask 077
+if [ ! -f "$ENV_FILE" ]; then
     {
         echo "# Tunnelo agent configuration. The token is only used for the first"
         echo "# registration; credentials live in /var/lib/tunnelo-agent afterwards."
         echo "TUNNELO_TOKEN=${TOKEN}"
-        [ -n "${TUNNELO_GATEWAY_URL:-}" ] && echo "TUNNELO_GATEWAY_URL=${TUNNELO_GATEWAY_URL}"
-        [ -n "${TUNNELO_SERVICES:-}" ] && echo "TUNNELO_SERVICES=${TUNNELO_SERVICES}"
         echo "# Uncomment if Jellyfin is not on this machine at the default port:"
         echo "#TUNNELO_SERVICE_URL=http://127.0.0.1:8096"
     } > "$ENV_FILE"
-    echo "Wrote $ENV_FILE"
 fi
+
+set_env_value() {
+    key="$1"
+    value="$2"
+    tmp_file="${ENV_FILE}.tmp.$$"
+    found=0
+    : > "$tmp_file"
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            "${key}="*)
+                if [ "$found" -eq 0 ]; then
+                    printf '%s=%s\n' "$key" "$value" >> "$tmp_file"
+                    found=1
+                fi
+                ;;
+            *) printf '%s\n' "$line" >> "$tmp_file" ;;
+        esac
+    done < "$ENV_FILE"
+    if [ "$found" -eq 0 ]; then
+        printf '%s=%s\n' "$key" "$value" >> "$tmp_file"
+    fi
+    chmod 600 "$tmp_file"
+    mv "$tmp_file" "$ENV_FILE"
+}
+
+[ -n "$TOKEN" ] && set_env_value TUNNELO_TOKEN "$TOKEN"
+[ -n "${TUNNELO_GATEWAY_URL:-}" ] && set_env_value TUNNELO_GATEWAY_URL "$TUNNELO_GATEWAY_URL"
+[ "${TUNNELO_SERVICE_URL+x}" = x ] && set_env_value TUNNELO_SERVICE_URL "$TUNNELO_SERVICE_URL"
+# An explicitly empty value clears a previous multi-service list and returns
+# the agent to its single-service default.
+[ "${TUNNELO_SERVICES+x}" = x ] && set_env_value TUNNELO_SERVICES "$TUNNELO_SERVICES"
+echo "Updated $ENV_FILE"
 
 cat > "$UNIT_FILE" <<'EOF'
 [Unit]
