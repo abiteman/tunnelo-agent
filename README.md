@@ -82,9 +82,11 @@ docker run -d --name tunnelo-agent \
   agent detects each service's type and the gateway gives each its own
   subdomain (the first entry is your primary address; the rest become
   `<primary>-radarr` etc., renamable from the dashboard). One tunnel, one
-  plan throughput ceiling shared across them. Changing the list restarts
-  registration automatically without resetting your tunnel. Make sure each
-  service has its own authentication enabled — the URLs are public.
+  plan throughput ceiling shared across them. Changing the list on a redeploy
+  updates the gateway with the saved agent secret—no new setup token and no
+  tunnel reset. Keep the state volume; a host with no saved state must use a
+  freshly rotated setup token. Make sure each service has its own
+  authentication enabled—the URLs are public.
 - The volume keeps your registration (credentials + private key) across
   container updates.
 
@@ -96,7 +98,9 @@ curl -fsSL https://raw.githubusercontent.com/abiteman/tunnelo-agent/main/install
 
 Installs `/usr/local/bin/tunnelo-agent` and a hardened systemd unit
 (capability bounding set reduced to `CAP_NET_ADMIN`). Re-run it any time to
-upgrade — an existing registration is never overwritten. Prefer to read
+upgrade or change `TUNNELO_SERVICES`; the installer updates explicitly supplied
+env values while preserving the saved registration, so no token is needed
+after enrollment. Prefer to read
 before you pipe to shell? Good instinct: [`install.sh`](install.sh).
 
 By default this exposes Jellyfin on this host. To expose several services on
@@ -190,6 +194,8 @@ Every flag has an environment variable; flags win.
 | `--wg-config-out` | `TUNNELO_WG_CONFIG_OUT` | `<state-dir>/tunnelo-wg.conf` | Where external mode writes the wg-quick config |
 | `--userspace` | `TUNNELO_USERSPACE` | `false` | Force userspace wireguard-go |
 | `--speedtest` | — | `false` | Re-run the upload speed test |
+| `--max-connections` | `TUNNELO_MAX_CONNECTIONS` | `256` | Maximum concurrent relays per exposed service |
+| `--connection-idle-timeout` | `TUNNELO_CONNECTION_IDLE_TIMEOUT` | `10m` | Close relays with no bytes in either direction |
 | `--log-level` | `TUNNELO_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
 ## Troubleshooting
@@ -205,9 +211,11 @@ Every flag has an environment variable; flags win.
 - **Service shows unreachable** — the agent probes `TUNNELO_SERVICE_URL`
   from *its own* network namespace; from inside Docker, `127.0.0.1` is the
   agent container, not your host. Use the host's LAN IP.
-- **Changed the service's port?** Set `TUNNELO_SERVICE_URL` to match (e.g.
-  `http://127.0.0.1:9096`). Your public subdomain is unaffected — the agent
-  bridges the gateway's port to wherever Jellyfin actually listens.
+- **Changed a service IP or port?** Update `TUNNELO_SERVICE_URL` or
+  `TUNNELO_SERVICES` and redeploy with the same state directory/volume. Local
+  IP-only changes need no control-plane call; port/list changes use the saved
+  agent secret. Your public subdomains remain assigned and no setup token is
+  required.
 
 ## Building from source
 

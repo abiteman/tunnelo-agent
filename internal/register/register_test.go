@@ -81,6 +81,30 @@ func TestRegisterSuccess(t *testing.T) {
 	}
 }
 
+func TestReconfigureUsesPersistedAgentCredentials(t *testing.T) {
+	var gotMethod, gotPath, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotAuth = r.Method, r.URL.Path, r.Header.Get("Authorization")
+		body := validResponse()
+		delete(body, "agent_secret") // gateway never echoes an existing secret
+		json.NewEncoder(w).Encode(body)
+	}))
+	defer srv.Close()
+
+	resp, err := NewClient(srv.URL).Reconfigure(context.Background(), "agt_test", "as_existing", Request{
+		PublicKey: "agentpubkey=", Services: []ServiceReport{{Port: 8096}},
+	})
+	if err != nil {
+		t.Fatalf("Reconfigure: %v", err)
+	}
+	if gotMethod != http.MethodPut || gotPath != "/v1/agents/agt_test/registration" {
+		t.Fatalf("request = %s %s, want PUT reconfiguration endpoint", gotMethod, gotPath)
+	}
+	if gotAuth != "Bearer as_existing" || resp.AgentSecret != "as_existing" {
+		t.Fatalf("persisted secret was not used/preserved: auth=%q response=%q", gotAuth, resp.AgentSecret)
+	}
+}
+
 func TestRegisterDefaultsApplied(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body := validResponse()
@@ -128,6 +152,7 @@ func TestAPIErrorRetryable(t *testing.T) {
 	}{
 		{http.StatusBadRequest, "bad_request", false},
 		{http.StatusUnauthorized, "invalid_token", false},
+		{http.StatusConflict, "token_used", false},
 		{http.StatusRequestEntityTooLarge, "too_large", false},
 		{http.StatusTooManyRequests, "rate_limited", true},
 		{http.StatusInternalServerError, "internal", true},

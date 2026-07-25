@@ -22,9 +22,11 @@ import (
 // traffic directly; the bind then fails with "address in use" and the
 // forwarder steps aside.
 type Forwarder struct {
-	ListenAddr string // tunnel-IP:port
-	TargetAddr string // Jellyfin host:port
-	Logger     *slog.Logger
+	ListenAddr     string // tunnel-IP:port
+	TargetAddr     string // Jellyfin host:port
+	MaxConnections int
+	IdleTimeout    time.Duration
+	Logger         *slog.Logger
 }
 
 // Run binds ListenAddr and relays connections to TargetAddr until ctx is
@@ -53,6 +55,11 @@ func (f *Forwarder) Run(ctx context.Context) error {
 	}
 	defer ln.Close()
 	log.Info("relaying gateway traffic to local service")
+	maxConnections := f.MaxConnections
+	if maxConnections <= 0 {
+		maxConnections = 256
+	}
+	slots := make(chan struct{}, maxConnections)
 
 	go func() {
 		<-ctx.Done()
@@ -67,7 +74,16 @@ func (f *Forwarder) Run(ctx context.Context) error {
 			}
 			return fmt.Errorf("accepting connection: %w", err)
 		}
-		go f.relay(ctx, conn, log)
+		select {
+		case slots <- struct{}{}:
+			go func() {
+				defer func() { <-slots }()
+				f.relay(ctx, conn, log)
+			}()
+		default:
+			log.Warn("connection limit reached; rejecting relay", "max_connections", maxConnections)
+			conn.Close()
+		}
 	}
 }
 
@@ -101,12 +117,85 @@ func (f *Forwarder) relay(ctx context.Context, src net.Conn, log *slog.Logger) {
 		return
 	}
 	defer dst.Close()
+	idleTimeout := f.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = 10 * time.Minute
+	}
+	activity := make(chan struct{}, 1)
+	touch := func() {
+		select {
+		case activity <- struct{}{}:
+		default:
+		}
+	}
+	src = &activityConn{Conn: src, touch: touch}
+	dst = &activityConn{Conn: dst, touch: touch}
+	done := make(chan struct{})
+	go func() {
+		timer := time.NewTimer(idleTimeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-activity:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(idleTimeout)
+			case <-timer.C:
+				log.Warn("closing idle relay", "idle_timeout", idleTimeout)
+				src.Close()
+				dst.Close()
+				return
+			case <-ctx.Done():
+				src.Close()
+				dst.Close()
+				return
+			case <-done:
+				return
+			}
+		}
+	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go pipe(&wg, dst, src)
 	go pipe(&wg, src, dst)
 	wg.Wait()
+	close(done)
+}
+
+// activityConn reports bytes in either direction to one shared idle timer, so
+// a long one-way media response remains alive while a truly silent socket is
+// eventually collected.
+type activityConn struct {
+	net.Conn
+	touch func()
+}
+
+func (c *activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
+}
+
+func (c *activityConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
+}
+
+func (c *activityConn) CloseWrite() error {
+	if tc, ok := c.Conn.(*net.TCPConn); ok {
+		return tc.CloseWrite()
+	}
+	return c.Conn.Close()
 }
 
 // samePort reports whether both host:port addresses use the same port.
@@ -121,8 +210,8 @@ func samePort(a, b string) bool {
 func pipe(wg *sync.WaitGroup, dst, src net.Conn) {
 	defer wg.Done()
 	io.Copy(dst, src)
-	if tc, ok := dst.(*net.TCPConn); ok {
-		tc.CloseWrite()
+	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+		cw.CloseWrite()
 	} else {
 		dst.Close()
 	}

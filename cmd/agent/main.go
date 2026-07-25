@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -88,22 +89,16 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	fingerprint := registrationFingerprint(cfg)
 	switch {
 	case state == nil:
 		if state, err = registerAgent(ctx, cfg, nil, log); err != nil {
 			return err
 		}
-	case !samePorts(state.Ports(), specPorts(cfg.Services)) && cfg.Token == "":
-		// The service set changed but there's no token to re-register with
-		// (tokens are one-time setup credentials). Keep running with the
-		// existing services rather than failing; the user sets TUNNELO_TOKEN
-		// to apply the change.
-		log.Warn("service set changed but TUNNELO_TOKEN is not set; keeping the existing services — set the token to apply the change",
-			"registered", state.Ports(), "configured", specPorts(cfg.Services))
-	case !samePorts(state.Ports(), specPorts(cfg.Services)):
-		// The configured service set changed: re-register (reusing the existing
-		// key so the tunnel doesn't reset) to pick up added/removed services.
-		log.Info("service set changed since last run; re-registering",
+	case state.RegistrationFingerprint != fingerprint:
+		// The setup token is single-use. Persisted agent credentials authorize
+		// ordinary environment-variable changes on redeploy.
+		log.Info("agent configuration changed since last run; updating registration",
 			"was", state.Ports(), "now", specPorts(cfg.Services))
 		if state, err = registerAgent(ctx, cfg, state, log); err != nil {
 			return err
@@ -142,9 +137,11 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 			forwarder := &tunnel.Forwarder{
 				// net.JoinHostPort brackets IPv6 hosts (e.g. [::1]:8096) so
 				// net.Dial/Listen accept them.
-				ListenAddr: net.JoinHostPort(tunnelIP, port),
-				TargetAddr: net.JoinHostPort(sv.spec.Host, port),
-				Logger:     log.With("service", sv.name, "subdomain", sv.sub),
+				ListenAddr:     net.JoinHostPort(tunnelIP, port),
+				TargetAddr:     net.JoinHostPort(sv.spec.Host, port),
+				MaxConnections: cfg.MaxConnections,
+				IdleTimeout:    cfg.ConnectionIdleTimeout,
+				Logger:         log.With("service", sv.name, "subdomain", sv.sub),
 			}
 			group.Go(func() error { return forwarder.Run(ctx) })
 		}
@@ -211,7 +208,7 @@ func buildServices(cfg *config.Config, state *register.State) ([]runService, err
 	for _, ss := range state.Services {
 		sp, ok := byPort[ss.Port]
 		if !ok {
-			// A port-set change triggers re-registration, so state and config
+			// A port-set change triggers reconfiguration, so state and config
 			// normally agree; skip anything stale defensively.
 			continue
 		}
@@ -228,12 +225,11 @@ func buildServices(cfg *config.Config, state *register.State) ([]runService, err
 	return out, nil
 }
 
-// registerAgent exchanges the user token for a tunnel configuration, retrying
-// transient gateway errors with backoff. When prev is non-nil the existing
-// WireGuard key is reused (a re-registration for a changed service set must
-// not reset the tunnel).
+// registerAgent enrolls a new agent with a setup token or updates an enrolled
+// agent with its saved credentials, retrying transient gateway errors with
+// backoff. Reconfiguration reuses the WireGuard key so the tunnel stays up.
 func registerAgent(ctx context.Context, cfg *config.Config, prev *register.State, log *slog.Logger) (*register.State, error) {
-	if cfg.Token == "" {
+	if prev == nil && cfg.Token == "" {
 		return nil, errors.New("not registered yet: set TUNNELO_TOKEN (or --token) to the token from your Tunnelo dashboard")
 	}
 
@@ -259,21 +255,23 @@ func registerAgent(ctx context.Context, cfg *config.Config, prev *register.State
 		req.Hostname = "unknown"
 	}
 
-	resp, err := registerWithRetry(ctx, cfg, req, log)
+	resp, err := registerWithRetry(ctx, cfg, prev, req, log)
 	if err != nil {
 		return nil, err
 	}
 
 	state := &register.State{
-		AgentID:           resp.AgentID,
-		AgentSecret:       resp.AgentSecret,
-		Subdomain:         resp.Subdomain,
-		PrivateKey:        key.String(),
-		WireGuard:         resp.WireGuard,
-		ServicePort:       resp.ServicePort,
-		Services:          serviceStates(resp),
-		HeartbeatInterval: resp.HeartbeatInterval,
-		Speedtest:         resp.Speedtest,
+		AgentID:                 resp.AgentID,
+		AgentSecret:             resp.AgentSecret,
+		Subdomain:               resp.Subdomain,
+		PrivateKey:              key.String(),
+		WireGuard:               resp.WireGuard,
+		ServicePort:             resp.ServicePort,
+		Services:                serviceStates(resp),
+		HeartbeatInterval:       resp.HeartbeatInterval,
+		Speedtest:               resp.Speedtest,
+		SpeedtestDone:           prev != nil && prev.SpeedtestDone,
+		RegistrationFingerprint: registrationFingerprint(cfg),
 	}
 	if err := state.Save(cfg.StateDir); err != nil {
 		return nil, err
@@ -283,7 +281,7 @@ func registerAgent(ctx context.Context, cfg *config.Config, prev *register.State
 	return state, nil
 }
 
-// registrationKey reuses prev's key (no tunnel reset on re-register) or
+// registrationKey reuses prev's key (no tunnel reset on reconfiguration) or
 // generates a fresh one.
 func registrationKey(prev *register.State) (wgtypes.Key, error) {
 	if prev != nil && prev.PrivateKey != "" {
@@ -301,18 +299,27 @@ func registrationKey(prev *register.State) (wgtypes.Key, error) {
 }
 
 // registerWithRetry posts the registration, retrying transient errors.
-func registerWithRetry(ctx context.Context, cfg *config.Config, req register.Request, log *slog.Logger) (*register.Response, error) {
+func registerWithRetry(ctx context.Context, cfg *config.Config, prev *register.State, req register.Request, log *slog.Logger) (*register.Response, error) {
 	client := register.NewClient(cfg.GatewayURL)
 	backoff := 2 * time.Second
 	for {
-		resp, err := client.Register(ctx, cfg.Token, req)
+		var resp *register.Response
+		var err error
+		if prev == nil {
+			resp, err = client.Register(ctx, cfg.Token, req)
+		} else {
+			resp, err = client.Reconfigure(ctx, prev.AgentID, prev.AgentSecret, req)
+		}
 		if err == nil {
 			return resp, nil
 		}
 		var apiErr *register.APIError
 		if errors.As(err, &apiErr) {
 			if apiErr.Fatal() {
-				return nil, fmt.Errorf("registration rejected — check your token in the Tunnelo dashboard: %w", err)
+				if prev == nil {
+					return nil, fmt.Errorf("registration rejected — check your setup token in the Tunnelo dashboard: %w", err)
+				}
+				return nil, fmt.Errorf("configuration update rejected — the saved agent credentials may have been revoked: %w", err)
 			}
 			if !apiErr.Retryable() {
 				return nil, fmt.Errorf("gateway rejected the registration request (agent/gateway version mismatch?): %w", err)
@@ -329,6 +336,18 @@ func registerWithRetry(ctx context.Context, cfg *config.Config, req register.Req
 		}
 		backoff = min(backoff*2, time.Minute)
 	}
+}
+
+// registrationFingerprint captures gateway-visible configuration. Changing
+// only the local target host does not require an API call; mode, primary
+// ordering, ports, and declared service types do.
+func registrationFingerprint(cfg *config.Config) string {
+	var b strings.Builder
+	b.WriteString(cfg.TunnelMode)
+	for _, svc := range cfg.Services {
+		fmt.Fprintf(&b, "|%d:%s", svc.Port, svc.Type)
+	}
+	return b.String()
 }
 
 // serviceStates maps the registration response's service assignments to
@@ -356,26 +375,6 @@ func detectOne(ctx context.Context, sp config.ServiceSpec, log *slog.Logger) det
 		log.Warn("service not detected (will keep checking via heartbeat)", "url", sp.URL, "error", res.Err)
 	}
 	return res
-}
-
-// samePorts reports whether two port sets are equal regardless of order.
-func samePorts(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	seen := make(map[int]int, len(a))
-	for _, p := range a {
-		seen[p]++
-	}
-	for _, p := range b {
-		seen[p]--
-	}
-	for _, n := range seen {
-		if n != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // specPorts returns the local ports of the configured services.

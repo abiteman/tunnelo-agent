@@ -91,7 +91,7 @@ func (e *APIError) Error() string {
 // Fatal reports whether the error indicates a bad credential, where retrying
 // is pointless and the agent should stop with an actionable message.
 func (e *APIError) Fatal() bool {
-	return e.Code == "invalid_token" || e.Code == "invalid_agent"
+	return e.Code == "invalid_token" || e.Code == "token_used" || e.Code == "invalid_agent"
 }
 
 // Retryable reports whether the gateway might accept the same request later.
@@ -135,16 +135,26 @@ func NewClient(baseURL string) *Client {
 // Register exchanges the user token for agent credentials and a WireGuard
 // configuration.
 func (c *Client) Register(ctx context.Context, token string, reg Request) (*Response, error) {
+	return c.submit(ctx, http.MethodPost, "/v1/agents/register", token, reg, "")
+}
+
+// Reconfigure updates an enrolled agent using its persisted agent_secret.
+// The one-time setup token is neither required nor accepted.
+func (c *Client) Reconfigure(ctx context.Context, agentID, agentSecret string, reg Request) (*Response, error) {
+	return c.submit(ctx, http.MethodPut, "/v1/agents/"+agentID+"/registration", agentSecret, reg, agentSecret)
+}
+
+func (c *Client) submit(ctx context.Context, method, path, credential string, reg Request, existingSecret string) (*Response, error) {
 	payload, err := json.Marshal(reg)
 	if err != nil {
 		return nil, fmt.Errorf("encoding registration request: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/agents/register", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Authorization", "Bearer "+credential)
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
@@ -163,6 +173,9 @@ func (c *Client) Register(ctx context.Context, token string, reg Request) (*Resp
 	var out Response
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("decoding registration response: %w", err)
+	}
+	if out.AgentSecret == "" {
+		out.AgentSecret = existingSecret
 	}
 	if err := validate(&out); err != nil {
 		return nil, fmt.Errorf("invalid registration response: %w", err)

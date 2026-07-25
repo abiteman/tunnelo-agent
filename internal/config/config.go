@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/abiteman/tunnelo-agent/internal/register"
 )
@@ -49,14 +50,16 @@ type Config struct {
 	// ServiceType optionally names the service ("jellyfin", "navidrome", …)
 	// for dashboard display; empty = autodetect (jellyfin probe, else "http").
 	// Applies to the single-service (ServiceURL) path only.
-	ServiceType string
-	Interface   string
-	MTU         int    // 0 = use the registration's value (gateway-chosen)
-	TunnelMode  string // register.TunnelManaged or register.TunnelExternal
-	WgConfigOut string // where external mode writes the wg-quick config
-	Userspace   bool   // force userspace wireguard-go
-	Speedtest   bool   // re-run the upload test even if already done
-	LogLevel    slog.Level
+	ServiceType           string
+	Interface             string
+	MTU                   int    // 0 = use the registration's value (gateway-chosen)
+	TunnelMode            string // register.TunnelManaged or register.TunnelExternal
+	WgConfigOut           string // where external mode writes the wg-quick config
+	Userspace             bool   // force userspace wireguard-go
+	Speedtest             bool   // re-run the upload test even if already done
+	MaxConnections        int    // concurrent relays across each service forwarder
+	ConnectionIdleTimeout time.Duration
+	LogLevel              slog.Level
 }
 
 const defaultGatewayURL = "https://api.tunnelo.io"
@@ -66,6 +69,7 @@ func Load(args []string) (*Config, error) {
 	fs := flag.NewFlagSet("tunnelo-agent", flag.ContinueOnError)
 	cfg := &Config{}
 	var logLevel string
+	var idleTimeout string
 
 	fs.StringVar(&cfg.Token, "token", envStr("TUNNELO_TOKEN", ""),
 		"one-time user token from the Tunnelo dashboard (env TUNNELO_TOKEN)")
@@ -93,6 +97,10 @@ func Load(args []string) (*Config, error) {
 		"use userspace wireguard-go even if the kernel module is available (env TUNNELO_USERSPACE)")
 	fs.BoolVar(&cfg.Speedtest, "speedtest", false,
 		"re-run the upload speed test on startup")
+	fs.IntVar(&cfg.MaxConnections, "max-connections", envIntDefault("TUNNELO_MAX_CONNECTIONS", 256),
+		"maximum concurrent connections per exposed service (env TUNNELO_MAX_CONNECTIONS)")
+	fs.StringVar(&idleTimeout, "connection-idle-timeout", envStr("TUNNELO_CONNECTION_IDLE_TIMEOUT", "10m"),
+		"close a relay after this long without bytes in either direction (env TUNNELO_CONNECTION_IDLE_TIMEOUT)")
 	fs.StringVar(&logLevel, "log-level", envStr("TUNNELO_LOG_LEVEL", "info"),
 		"log level: debug, info, warn, error (env TUNNELO_LOG_LEVEL)")
 
@@ -112,6 +120,14 @@ func Load(args []string) (*Config, error) {
 	if cfg.MTU != 0 && (cfg.MTU < 576 || cfg.MTU > 1500) {
 		return nil, fmt.Errorf("invalid MTU %d (want 576-1500, or 0 for the gateway-provided value)", cfg.MTU)
 	}
+	if cfg.MaxConnections < 1 || cfg.MaxConnections > 100000 {
+		return nil, fmt.Errorf("invalid max connections %d (want 1-100000)", cfg.MaxConnections)
+	}
+	parsedIdleTimeout, err := time.ParseDuration(idleTimeout)
+	if err != nil || parsedIdleTimeout < 30*time.Second || parsedIdleTimeout > 24*time.Hour {
+		return nil, fmt.Errorf("invalid connection idle timeout %q (want 30s-24h)", idleTimeout)
+	}
+	cfg.ConnectionIdleTimeout = parsedIdleTimeout
 
 	// Build the service list: the multi-service env when set, else the single
 	// ServiceURL as a one-entry list (so existing installs are unchanged).
@@ -230,4 +246,11 @@ func envInt(key string) int {
 		return 0
 	}
 	return n
+}
+
+func envIntDefault(key string, fallback int) int {
+	if os.Getenv(key) == "" {
+		return fallback
+	}
+	return envInt(key)
 }
