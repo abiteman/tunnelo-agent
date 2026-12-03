@@ -93,20 +93,21 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		if state, err = registerAgent(ctx, cfg, nil, log); err != nil {
 			return err
 		}
-	case !samePorts(state.Ports(), specPorts(cfg.Services)) && cfg.Token == "":
-		// The service set changed but there's no token to re-register with
-		// (tokens are one-time setup credentials). Keep running with the
-		// existing services rather than failing; the user sets TUNNELO_TOKEN
-		// to apply the change.
-		log.Warn("service set changed but TUNNELO_TOKEN is not set; keeping the existing services — set the token to apply the change",
-			"registered", state.Ports(), "configured", specPorts(cfg.Services))
 	case !samePorts(state.Ports(), specPorts(cfg.Services)):
-		// The configured service set changed: re-register (reusing the existing
-		// key so the tunnel doesn't reset) to pick up added/removed services.
+		// The configured service set changed: re-register with this agent's own
+		// credentials (reusing the existing key so the tunnel doesn't reset) to
+		// pick up added/removed services. No token needed: tokens only enroll.
 		log.Info("service set changed since last run; re-registering",
 			"was", state.Ports(), "now", specPorts(cfg.Services))
-		if state, err = registerAgent(ctx, cfg, state, log); err != nil {
-			return err
+		next, rerr := registerAgent(ctx, cfg, state, log)
+		switch {
+		case errors.Is(rerr, errKeepExisting):
+			log.Warn("this gateway can't apply service changes without a token yet; keeping the existing services — set TUNNELO_TOKEN to apply the change",
+				"registered", state.Ports(), "configured", specPorts(cfg.Services))
+		case rerr != nil:
+			return rerr
+		default:
+			state = next
 		}
 	default:
 		log.Info("using existing registration", "agent_id", state.AgentID,
@@ -181,7 +182,7 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		err := sender.Run(ctx)
 		if errors.Is(err, heartbeat.ErrAgentRevoked) {
 			// Key regenerated from the dashboard: this registration is dead.
-			log.Error("gateway revoked this agent; removing local state — restart with a fresh TUNNELO_TOKEN to re-register")
+			log.Error("gateway revoked this agent; removing local state — regenerate the token in the Tunnelo dashboard and restart with it to set up again")
 			if rmErr := register.Remove(cfg.StateDir); rmErr != nil {
 				log.Error("removing state", "error", rmErr)
 			}
@@ -228,12 +229,20 @@ func buildServices(cfg *config.Config, state *register.State) ([]runService, err
 	return out, nil
 }
 
-// registerAgent exchanges the user token for a tunnel configuration, retrying
-// transient gateway errors with backoff. When prev is non-nil the existing
-// WireGuard key is reused (a re-registration for a changed service set must
-// not reset the tunnel).
+// errKeepExisting means a re-registration couldn't run (an older gateway
+// without agent re-registration, and no token to fall back on); the caller
+// keeps the current registration.
+var errKeepExisting = errors.New("re-registration unavailable; keeping existing registration")
+
+// registerAgent obtains a tunnel configuration, retrying transient gateway
+// errors with backoff. With no prev it enrolls with the user token. With prev
+// it re-registers with prev's own agent credentials and reuses its WireGuard
+// key (a re-registration for a changed service set must not reset the
+// tunnel); against a gateway too old for that it falls back to the token if
+// one is set.
 func registerAgent(ctx context.Context, cfg *config.Config, prev *register.State, log *slog.Logger) (*register.State, error) {
-	if cfg.Token == "" {
+	enrolled := prev != nil && prev.AgentID != "" && prev.AgentSecret != ""
+	if !enrolled && cfg.Token == "" {
 		return nil, errors.New("not registered yet: set TUNNELO_TOKEN (or --token) to the token from your Tunnelo dashboard")
 	}
 
@@ -259,7 +268,39 @@ func registerAgent(ctx context.Context, cfg *config.Config, prev *register.State
 		req.Hostname = "unknown"
 	}
 
-	resp, err := registerWithRetry(ctx, cfg, req, log)
+	client := register.NewClient(cfg.GatewayURL)
+	var resp *register.Response
+	if enrolled {
+		resp, err = withRetry(ctx, log, func() (*register.Response, error) {
+			return client.Reregister(ctx, prev.AgentID, prev.AgentSecret, req)
+		})
+		var apiErr *register.APIError
+		switch {
+		case errors.As(err, &apiErr) && apiErr.NotFound():
+			if cfg.Token == "" {
+				return nil, errKeepExisting
+			}
+			log.Info("gateway has no agent re-registration; re-registering with the token")
+			enrolled = false
+		case errors.As(err, &apiErr) && apiErr.Code == "invalid_agent":
+			// This enrollment is gone (token regenerated, account removed): drop
+			// the dead state so a fresh token enrolls cleanly, and use the
+			// configured token now if there is one.
+			log.Warn("gateway revoked this agent's enrollment; removing local state")
+			if rmErr := register.Remove(cfg.StateDir); rmErr != nil {
+				log.Error("removing state", "error", rmErr)
+			}
+			if cfg.Token == "" {
+				return nil, errors.New("this agent's enrollment was revoked: regenerate the token in the Tunnelo dashboard and restart with TUNNELO_TOKEN set to it")
+			}
+			enrolled = false
+		}
+	}
+	if !enrolled {
+		resp, err = withRetry(ctx, log, func() (*register.Response, error) {
+			return client.Register(ctx, cfg.Token, req)
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -300,19 +341,24 @@ func registrationKey(prev *register.State) (wgtypes.Key, error) {
 	return key, nil
 }
 
-// registerWithRetry posts the registration, retrying transient errors.
-func registerWithRetry(ctx context.Context, cfg *config.Config, req register.Request, log *slog.Logger) (*register.Response, error) {
-	client := register.NewClient(cfg.GatewayURL)
+// withRetry runs a registration call, retrying transient errors.
+func withRetry(ctx context.Context, log *slog.Logger, call func() (*register.Response, error)) (*register.Response, error) {
 	backoff := 2 * time.Second
 	for {
-		resp, err := client.Register(ctx, cfg.Token, req)
+		resp, err := call()
 		if err == nil {
 			return resp, nil
 		}
 		var apiErr *register.APIError
 		if errors.As(err, &apiErr) {
+			if apiErr.Code == "token_used" {
+				return nil, fmt.Errorf("this setup token was already used by another machine — regenerate it in the Tunnelo dashboard and use the new one: %w", err)
+			}
 			if apiErr.Fatal() {
 				return nil, fmt.Errorf("registration rejected — check your token in the Tunnelo dashboard: %w", err)
+			}
+			if apiErr.NotFound() {
+				return nil, err
 			}
 			if !apiErr.Retryable() {
 				return nil, fmt.Errorf("gateway rejected the registration request (agent/gateway version mismatch?): %w", err)

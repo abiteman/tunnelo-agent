@@ -53,9 +53,11 @@ How the agent reacts:
 
 ## `POST /v1/agents/register`
 
-Exchanges a user token for a WireGuard peer configuration. Idempotent per
-token: re-registering with the same token replaces the previous peer for that
-server seat.
+Exchanges a user token for a WireGuard peer configuration. A token enrolls
+one agent: once used, the gateway accepts it again only with the same
+WireGuard public key, and answers any other key with `409 token_used`
+(fatal: regenerate the token in the dashboard). An enrolled agent changes its
+registration with `POST /v1/agents/{agent_id}/reregister` instead.
 
 Auth: **user token**.
 
@@ -130,9 +132,20 @@ reports via the speedtest endpoint):
 - `allowed_ips` is deliberately narrow (the gateway's tunnel IP only): the
   tunnel carries proxy traffic, nothing else.
 - `heartbeat_interval_seconds` sets the agent's reporting cadence.
-- Re-registering with the same user token replaces the previous peer for
-  the seat and **revokes the old `agent_secret`** — one seat, one active
-  peer.
+- A re-registration replaces the previous peer for the seat and **revokes
+  the old `agent_id` and `agent_secret`** — one seat, one active peer.
+
+## `POST /v1/agents/{agent_id}/reregister`
+
+Same request and response as `/v1/agents/register`, authenticated with the
+agent's own credentials (Auth: **agent secret**). The agent uses it when its
+configured service set changes, reusing its WireGuard key. Save the new
+`agent_id`/`agent_secret` at once: the old ones are revoked.
+- `401 invalid_agent`: the enrollment is gone (token regenerated); the agent
+  drops its state and enrolls with `TUNNELO_TOKEN` if set.
+- A plain `404` (no error envelope): an older gateway without this route; the
+  agent falls back to the token if set, otherwise keeps its current
+  registration.
 
 ## `POST /v1/agents/{agent_id}/heartbeat`
 

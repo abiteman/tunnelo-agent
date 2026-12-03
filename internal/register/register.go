@@ -1,5 +1,6 @@
 // Package register exchanges a one-time user token for agent credentials
-// and a WireGuard peer configuration, per docs/API.md.
+// and a WireGuard peer configuration, per docs/API.md. An enrolled agent
+// re-registers with its own credentials, never the token.
 package register
 
 import (
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -91,7 +93,13 @@ func (e *APIError) Error() string {
 // Fatal reports whether the error indicates a bad credential, where retrying
 // is pointless and the agent should stop with an actionable message.
 func (e *APIError) Fatal() bool {
-	return e.Code == "invalid_token" || e.Code == "invalid_agent"
+	return e.Code == "invalid_token" || e.Code == "invalid_agent" || e.Code == "token_used"
+}
+
+// NotFound reports a 404 without the gateway's error envelope: a gateway too
+// old to know the endpoint.
+func (e *APIError) NotFound() bool {
+	return e.StatusCode == http.StatusNotFound && e.Code == "unknown"
 }
 
 // Retryable reports whether the gateway might accept the same request later.
@@ -133,18 +141,30 @@ func NewClient(baseURL string) *Client {
 }
 
 // Register exchanges the user token for agent credentials and a WireGuard
-// configuration.
+// configuration. The token enrolls one agent: the gateway refuses a second
+// machine with 409 token_used.
 func (c *Client) Register(ctx context.Context, token string, reg Request) (*Response, error) {
+	return c.post(ctx, "/v1/agents/register", token, reg)
+}
+
+// Reregister changes an enrolled agent's registration (service set, key,
+// tunnel mode) with its own credentials. The response carries a new agent
+// identity; the old one is revoked, so the caller must save it at once.
+func (c *Client) Reregister(ctx context.Context, agentID, agentSecret string, reg Request) (*Response, error) {
+	return c.post(ctx, "/v1/agents/"+url.PathEscape(agentID)+"/reregister", agentSecret, reg)
+}
+
+func (c *Client) post(ctx context.Context, path, bearer string, reg Request) (*Response, error) {
 	payload, err := json.Marshal(reg)
 	if err != nil {
 		return nil, fmt.Errorf("encoding registration request: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/agents/register", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Authorization", "Bearer "+bearer)
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {

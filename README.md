@@ -202,6 +202,10 @@ Every flag has an environment variable; flags win.
   set Jellyfin's transcoding bitrate below your measured upload.
 - **"gateway revoked this agent"** — you regenerated the key from the
   dashboard. Restart the agent with a fresh `TUNNELO_TOKEN`.
+- **"this setup token was already used"** — a token sets up one machine.
+  Moving to a new machine, or reinstalling without the agent's saved state,
+  needs a token regenerated from the dashboard. Changing services on an
+  already set-up agent doesn't need the token at all.
 - **Service shows unreachable** — the agent probes `TUNNELO_SERVICE_URL`
   from *its own* network namespace; from inside Docker, `127.0.0.1` is the
   agent container, not your host. Use the host's LAN IP.
