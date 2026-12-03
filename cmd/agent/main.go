@@ -205,7 +205,10 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 }
 
 // buildServices joins the gateway's per-service assignments (state) with the
-// local specs (config) by port, building each service's prober.
+// local specs by port, building each service's prober. The configuration
+// wins; a registered port that isn't configured any more (a service change
+// the gateway refused, so the old registration stays) runs from the spec
+// saved with the registration. See registeredSpec.
 func buildServices(cfg *config.Config, state *register.State) ([]runService, error) {
 	byPort := make(map[int]config.ServiceSpec, len(cfg.Services))
 	for _, sp := range cfg.Services {
@@ -215,9 +218,7 @@ func buildServices(cfg *config.Config, state *register.State) ([]runService, err
 	for _, ss := range state.Services {
 		sp, ok := byPort[ss.Port]
 		if !ok {
-			// A port-set change triggers re-registration, so state and config
-			// normally agree; skip anything stale defensively.
-			continue
+			sp = registeredSpec(cfg, ss)
 		}
 		out = append(out, runService{
 			spec:   sp,
@@ -230,6 +231,41 @@ func buildServices(cfg *config.Config, state *register.State) ([]runService, err
 		return nil, fmt.Errorf("no services resolved from the registration")
 	}
 	return out, nil
+}
+
+// registeredSpec is the local spec a registered service was set up with:
+// the one saved in state, or, for state written by older agents (no saved
+// spec), the same port on the first configured service's host.
+func registeredSpec(cfg *config.Config, ss register.ServiceState) config.ServiceSpec {
+	if ss.Host != "" && ss.URL != "" {
+		return config.ServiceSpec{Host: ss.Host, Port: ss.Port, URL: ss.URL, HealthPath: ss.HealthPath, Type: ss.Type}
+	}
+	host, healthPath := "127.0.0.1", ""
+	if len(cfg.Services) > 0 {
+		host, healthPath = cfg.Services[0].Host, cfg.Services[0].HealthPath
+	}
+	return config.ServiceSpec{
+		Host:       host,
+		Port:       ss.Port,
+		URL:        "http://" + net.JoinHostPort(host, strconv.Itoa(ss.Port)),
+		HealthPath: healthPath,
+	}
+}
+
+// rememberSpecs saves each registered service's local spec in state.
+func rememberSpecs(state *register.State, specs []config.ServiceSpec) {
+	byPort := make(map[int]config.ServiceSpec, len(specs))
+	for _, sp := range specs {
+		byPort[sp.Port] = sp
+	}
+	for i, ss := range state.Services {
+		if sp, ok := byPort[ss.Port]; ok {
+			state.Services[i].Host = sp.Host
+			state.Services[i].URL = sp.URL
+			state.Services[i].HealthPath = sp.HealthPath
+			state.Services[i].Type = sp.Type
+		}
+	}
 }
 
 // errKeepExisting means a re-registration couldn't run (an older gateway
@@ -325,6 +361,7 @@ func registerAgent(ctx context.Context, cfg *config.Config, prev *register.State
 		HeartbeatInterval: resp.HeartbeatInterval,
 		Speedtest:         resp.Speedtest,
 	}
+	rememberSpecs(state, cfg.Services)
 	if err := state.Save(cfg.StateDir); err != nil {
 		return nil, err
 	}
