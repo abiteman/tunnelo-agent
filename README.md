@@ -206,6 +206,9 @@ Every flag has an environment variable; flags win.
   Moving to a new machine, or reinstalling without the agent's saved state,
   needs a token regenerated from the dashboard. Changing services on an
   already set-up agent doesn't need the token at all.
+- **"keeping the existing services: ... too many services"** — your account
+  is at its service limit (16). Remove a service you no longer use in the
+  dashboard, then restart the agent.
 - **Service shows unreachable** — the agent probes `TUNNELO_SERVICE_URL`
   from *its own* network namespace; from inside Docker, `127.0.0.1` is the
   agent container, not your host. Use the host's LAN IP.

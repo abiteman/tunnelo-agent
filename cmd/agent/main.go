@@ -104,6 +104,9 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		case errors.Is(rerr, errKeepExisting):
 			log.Warn("this gateway can't apply service changes without a token yet; keeping the existing services — set TUNNELO_TOKEN to apply the change",
 				"registered", state.Ports(), "configured", specPorts(cfg.Services))
+		case errors.Is(rerr, errServiceCap):
+			log.Warn("keeping the existing services: "+rerr.Error(),
+				"registered", state.Ports(), "configured", specPorts(cfg.Services))
 		case rerr != nil:
 			return rerr
 		default:
@@ -234,6 +237,10 @@ func buildServices(cfg *config.Config, state *register.State) ([]runService, err
 // keeps the current registration.
 var errKeepExisting = errors.New("re-registration unavailable; keeping existing registration")
 
+// errServiceCap means the gateway refused a service change because the
+// account would exceed its service limit; the existing registration stays.
+var errServiceCap = errors.New("gateway refused the service change: too many services")
+
 // registerAgent obtains a tunnel configuration, retrying transient gateway
 // errors with backoff. With no prev it enrolls with the user token. With prev
 // it re-registers with prev's own agent credentials and reuses its WireGuard
@@ -282,6 +289,8 @@ func registerAgent(ctx context.Context, cfg *config.Config, prev *register.State
 			}
 			log.Info("gateway has no agent re-registration; re-registering with the token")
 			enrolled = false
+		case errors.As(err, &apiErr) && apiErr.Code == "too_many_services":
+			return nil, fmt.Errorf("%w: %s", errServiceCap, apiErr.Message)
 		case errors.As(err, &apiErr) && apiErr.Code == "invalid_agent":
 			// This enrollment is gone (token regenerated, account removed): drop
 			// the dead state so a fresh token enrolls cleanly, and use the
