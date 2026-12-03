@@ -33,6 +33,14 @@ type ServiceState struct {
 	Name      string `json:"name"`
 	Subdomain string `json:"subdomain"`
 	Port      int    `json:"port"`
+	// The local service this assignment was registered for, so a refused
+	// service change can keep running the registered services even when they
+	// are no longer in the configuration. Empty in state written by older
+	// agents.
+	Host       string `json:"host,omitempty"`
+	URL        string `json:"url,omitempty"`
+	HealthPath string `json:"health_path,omitempty"`
+	Type       string `json:"type,omitempty"`
 }
 
 // Ports returns the local ports the registration covers, for detecting a
