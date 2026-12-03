@@ -43,7 +43,7 @@ How the agent reacts:
   retrying.
 - `invalid_agent` — the agent discards its persisted state and requires
   re-registration. The gateway sends this **only** for truly revoked
-  credentials (key regenerated, seat re-registered), never for transient
+  credentials (token regenerated, account deleted), never for transient
   conditions — those are `503 not_ready`.
 - Any other 4xx (e.g. `bad_request`) — the request itself is wrong;
   registration fails fast instead of retrying. `429` is the exception and
@@ -54,9 +54,8 @@ How the agent reacts:
 ## `POST /v1/agents/register`
 
 Exchanges a user token for a WireGuard peer configuration. A token enrolls
-one agent: once used, the gateway accepts it again only with the same
-WireGuard public key, and answers any other key with `409 token_used`
-(fatal: regenerate the token in the dashboard). An enrolled agent changes its
+one agent: once used, the gateway answers any further registration with it
+with `409 token_used` (fatal: regenerate the token in the dashboard). An enrolled agent changes its
 registration with `POST /v1/agents/{agent_id}/reregister` instead.
 
 Auth: **user token**.
@@ -132,15 +131,18 @@ reports via the speedtest endpoint):
 - `allowed_ips` is deliberately narrow (the gateway's tunnel IP only): the
   tunnel carries proxy traffic, nothing else.
 - `heartbeat_interval_seconds` sets the agent's reporting cadence.
-- A re-registration replaces the previous peer for the seat and **revokes
-  the old `agent_id` and `agent_secret`** — one seat, one active peer.
+- One seat, one active peer: a new machine needs a regenerated token, which
+  revokes the old agent's `agent_id` and `agent_secret`.
 
 ## `POST /v1/agents/{agent_id}/reregister`
 
 Same request and response as `/v1/agents/register`, authenticated with the
 agent's own credentials (Auth: **agent secret**). The agent uses it when its
-configured service set changes, reusing its WireGuard key. Save the new
-`agent_id`/`agent_secret` at once: the old ones are revoked.
+configured service set changes, reusing its WireGuard key. The update is in
+place: the response carries the same `agent_id` and `agent_secret`, so a retry
+after a lost response just applies the change again.
+- `409 too_many_services`: the account is at its service limit; the agent
+  keeps its current services and logs the gateway's message.
 - `401 invalid_agent`: the enrollment is gone (token regenerated); the agent
   drops its state and enrolls with `TUNNELO_TOKEN` if set.
 - A plain `404` (no error envelope): an older gateway without this route; the
