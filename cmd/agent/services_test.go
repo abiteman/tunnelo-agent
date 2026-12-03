@@ -1,6 +1,8 @@
 package main
 
 import (
+	"io"
+	"log/slog"
 	"testing"
 
 	"github.com/abiteman/tunnelo-agent/internal/config"
@@ -59,5 +61,38 @@ func TestRememberSpecsSavesLocalSpec(t *testing.T) {
 	}
 	if state.Services[1].Host != "" {
 		t.Fatal("unconfigured port got a spec")
+	}
+}
+
+// A service that moved host without a re-registration has its saved spec
+// updated, so a later refused change falls back to where it last ran.
+func TestSyncSpecsFollowsMovedService(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{StateDir: dir, Services: []config.ServiceSpec{
+		{Host: "10.0.0.20", Port: 8096, URL: "http://10.0.0.20:8096", HealthPath: "/health"},
+	}}
+	state := &register.State{AgentID: "ag_1", Services: []register.ServiceState{
+		{Name: "jellyfin", Subdomain: "falcon", Port: 8096, Host: "10.0.0.9", URL: "http://10.0.0.9:8096"},
+	}}
+	syncSpecs(cfg, state, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	saved, err := register.LoadState(dir)
+	if err != nil || saved == nil {
+		t.Fatalf("state not saved: %v", err)
+	}
+	got := saved.Services[0]
+	if got.Host != "10.0.0.20" || got.URL != "http://10.0.0.20:8096" || got.HealthPath != "/health" {
+		t.Fatalf("saved spec = %+v, want the moved host", got)
+	}
+
+	// With the port now dropped from the config (a refused change), the
+	// fallback runs it from the latest host.
+	cfg.Services = []config.ServiceSpec{{Host: "10.0.0.20", Port: 9000, URL: "http://10.0.0.20:9000"}}
+	svcs, err := buildServices(cfg, saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svcs[0].spec.URL != "http://10.0.0.20:8096" {
+		t.Fatalf("fallback URL = %s, want the moved host", svcs[0].spec.URL)
 	}
 }

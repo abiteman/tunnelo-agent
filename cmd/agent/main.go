@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -117,6 +118,7 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 			"subdomain", state.Subdomain, "services", len(state.Services))
 	}
 
+	syncSpecs(cfg, state, log)
 	services, err := buildServices(cfg, state)
 	if err != nil {
 		return err
@@ -265,6 +267,21 @@ func rememberSpecs(state *register.State, specs []config.ServiceSpec) {
 			state.Services[i].HealthPath = sp.HealthPath
 			state.Services[i].Type = sp.Type
 		}
+	}
+}
+
+// syncSpecs records the current local spec of every configured, registered
+// port and saves the state when that changed. A service can move host
+// without a re-registration, and a later refused change should fall back to
+// where each service last ran, not where it was first registered.
+func syncSpecs(cfg *config.Config, state *register.State, log *slog.Logger) {
+	before := slices.Clone(state.Services)
+	rememberSpecs(state, cfg.Services)
+	if slices.Equal(before, state.Services) {
+		return
+	}
+	if err := state.Save(cfg.StateDir); err != nil {
+		log.Warn("saving service specs", "error", err)
 	}
 }
 
