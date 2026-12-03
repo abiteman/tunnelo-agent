@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -359,8 +361,16 @@ func registerAgent(ctx context.Context, cfg *config.Config, prev *register.State
 		}
 	}
 	if !enrolled {
+		// The token is spent by the first registration that reaches the
+		// gateway. The enrollment secret, repeated on every retry below, lets
+		// a retry after a lost response still get this enrollment's
+		// credentials.
+		enrollReq := req
+		if enrollReq.EnrollmentSecret, err = newEnrollmentSecret(); err != nil {
+			return nil, err
+		}
 		resp, err = withRetry(ctx, log, func() (*register.Response, error) {
-			return client.Register(ctx, cfg.Token, req)
+			return client.Register(ctx, cfg.Token, enrollReq)
 		})
 	}
 	if err != nil {
@@ -402,6 +412,16 @@ func registrationKey(prev *register.State) (wgtypes.Key, error) {
 		return wgtypes.Key{}, fmt.Errorf("generating WireGuard keypair: %w", err)
 	}
 	return key, nil
+}
+
+// newEnrollmentSecret returns a random enrollment secret (see
+// register.Request.EnrollmentSecret).
+func newEnrollmentSecret() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generating enrollment secret: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // withRetry runs a registration call, retrying transient errors.

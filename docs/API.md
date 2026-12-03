@@ -58,6 +58,12 @@ one agent: once used, the gateway answers any further registration with it
 with `409 token_used` (fatal: regenerate the token in the dashboard). An enrolled agent changes its
 registration with `POST /v1/agents/{agent_id}/reregister` instead.
 
+The agent sends `"enrollment_secret"`: 64 random hex characters made for one
+enrollment, repeated on every retry of it and never saved. If the first
+response is lost, a retry with the same token, secret and public key gets
+this enrollment's credentials (same `agent_id`, a fresh `agent_secret`)
+instead of `409 token_used`.
+
 Auth: **user token**.
 
 Request:

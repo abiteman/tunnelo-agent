@@ -32,6 +32,11 @@ type Request struct {
 	AgentVersion string          `json:"agent_version"`
 	TunnelMode   string          `json:"tunnel_mode"` // TunnelManaged or TunnelExternal
 	Services     []ServiceReport `json:"services"`
+	// EnrollmentSecret is sent with a setup-token registration only: a random
+	// value made for that one enrollment and repeated on each retry of it, so
+	// a retry whose first response was lost still gets credentials. It is
+	// never saved.
+	EnrollmentSecret string `json:"enrollment_secret,omitempty"`
 }
 
 // Peer describes the gateway-side WireGuard peer.
